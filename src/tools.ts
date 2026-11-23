@@ -11,6 +11,7 @@ import {
 } from './mail.js';
 import { SCOPES, type Session } from './auth.js';
 import { rateLimit } from './store.js';
+import { SqliteStore } from './sqlite.js';
 
 const account = z.string().min(1).max(40),
   id = z.string().min(1).max(2000);
@@ -32,7 +33,7 @@ export function registerTools(
     description: string,
     schema: S,
     readOnly: boolean,
-    fn: (args: z.output<S>) => Promise<unknown>,
+    fn: (args: z.output<S>, session: Session) => Promise<unknown>,
     send = false,
     destructive = false,
   ) {
@@ -61,7 +62,7 @@ export function registerTools(
             if (!_db) throw new MailError('Send rate limiter unavailable');
             await rateLimit(_db, session.sub, 'send', 30, 3600);
           }
-          return boundedJson(await fn(args as z.output<S>));
+          return boundedJson(await fn(args as z.output<S>, session));
         } catch (e) {
           throw new UserError(
             e instanceof MailError
@@ -253,6 +254,117 @@ export function registerTools(
     true,
     true,
   );
+  if (_db instanceof SqliteStore) {
+    const store = _db;
+    const uploadId = z.uuid();
+    const checkAccount = (value: string) => {
+      if (!mail.listAccounts().some((a) => a.id === value)) throw new MailError('Unknown account');
+    };
+    const checked = <T>(fn: () => T): T => {
+      try {
+        return fn();
+      } catch (e) {
+        throw new MailError(e instanceof Error ? e.message : 'Upload failed');
+      }
+    };
+    tool(
+      'begin_attachment_upload',
+      'Create a private temporary upload for a future explicitly authorized send. SHA-256 is the lowercase hexadecimal digest of the raw file. Upload expires after seven days.',
+      z.object({
+        account,
+        filename: z
+          .string()
+          .min(1)
+          .max(998)
+          .regex(/^[^\r\n\0]+$/),
+        contentType: z
+          .string()
+          .min(1)
+          .max(998)
+          .regex(/^[^\r\n\0]+$/),
+        size: z
+          .number()
+          .int()
+          .min(1)
+          .max(12 * 1024 * 1024),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+      false,
+      async (a, s) => {
+        checkAccount(a.account);
+        return checked(() =>
+          store.createUpload(s.sub, a.account, a.filename, a.contentType, a.size, a.sha256),
+        );
+      },
+    );
+    tool(
+      'put_attachment_chunk',
+      'Upload chunks sequentially, never in parallel, due to tunnel session limits. Each chunk is independently base64-encoded, with a zero-based index; all except the last must be exactly 262144 decoded bytes. Repeating an identical chunk is safe.',
+      z.object({
+        account,
+        uploadId,
+        part: z.number().int().min(0).max(47),
+        base64: z
+          .string()
+          .max(349528)
+          .regex(/^[A-Za-z0-9+/]*={0,2}$/)
+          .refine((v) => v.length % 4 === 0),
+      }),
+      false,
+      async (a, s) => {
+        checkAccount(a.account);
+        return checked(() =>
+          store.putUploadChunk(
+            s.sub,
+            a.account,
+            a.uploadId,
+            a.part,
+            Buffer.from(a.base64, 'base64'),
+          ),
+        );
+      },
+    );
+    tool(
+      'verify_attachment_upload',
+      'Verify that all chunks are present and match the original file size and SHA-256 without sending mail.',
+      z.object({ account, uploadId }),
+      true,
+      async (a, s) => {
+        checkAccount(a.account);
+        const item = checked(() => store.readUpload(s.sub, a.account, a.uploadId));
+        return { verified: true, bytes: Buffer.byteLength(item.base64, 'base64') };
+      },
+    );
+    tool(
+      'send_staged_message',
+      'Send a new email with previously uploaded attachments only when explicitly authorized. SHA-256 and size are verified before SMTP. Use the same idempotency key on retry; SMTP acceptance is not proof of delivery.',
+      z.object({
+        account,
+        message: composeSchema.omit({ attachments: true }),
+        uploadIds: z
+          .array(uploadId)
+          .min(1)
+          .max(10)
+          .refine((ids) => new Set(ids).size === ids.length),
+        idempotencyKey: key,
+      }),
+      false,
+      async (a, s) => {
+        checkAccount(a.account);
+        const attachments = checked(() =>
+          a.uploadIds.map((id) => store.readUpload(s.sub, a.account, id)),
+        );
+        if (
+          attachments.reduce((n, item) => n + Buffer.byteLength(item.base64, 'base64'), 0) >
+          12 * 1024 * 1024
+        )
+          throw new MailError('Total attachments exceed 12 MiB');
+        return mail.send(a.account, { ...a.message, attachments }, a.idempotencyKey);
+      },
+      true,
+      true,
+    );
+  }
   tool(
     'send_draft',
     'Send an existing draft after user authorization. The original draft remains for safe retries; remove it explicitly after successful SMTP acceptance if desired.',

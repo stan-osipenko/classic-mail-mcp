@@ -41,6 +41,15 @@ const clean = z
   .max(998)
   .refine((s) => !/[\r\n\0]/.test(s), 'Header must be a single line');
 const address = z.email().max(254);
+const attachmentSchema = z.object({
+  filename: clean,
+  contentType: clean,
+  base64: z
+    .string()
+    .max(5_600_000)
+    .regex(/^[A-Za-z0-9+/]*={0,2}$/)
+    .refine((value) => value.length % 4 === 0, 'Invalid base64 length'),
+});
 export const composeSchema = z.object({
   to: z.array(address).max(50).default([]),
   cc: z.array(address).max(50).default([]),
@@ -48,21 +57,23 @@ export const composeSchema = z.object({
   subject: clean,
   text: z.string().max(500_000),
   html: z.string().max(500_000).optional(),
+  attachments: z.array(attachmentSchema).max(10).default([]),
+});
+export type Compose = z.infer<typeof composeSchema>;
+const internalComposeSchema = composeSchema.extend({
   attachments: z
     .array(
-      z.object({
-        filename: clean,
-        contentType: clean,
+      attachmentSchema.extend({
         base64: z
           .string()
-          .max(5_600_000)
-          .regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
+          .max(16_777_216)
+          .regex(/^[A-Za-z0-9+/]*={0,2}$/)
+          .refine((value) => value.length % 4 === 0, 'Invalid base64 length'),
       }),
     )
     .max(10)
     .default([]),
 });
-export type Compose = z.infer<typeof composeSchema>;
 
 const refSchema = z.object({
   account: z.string(),
@@ -244,9 +255,12 @@ export class MailService {
   async listFolders(account: string) {
     return this.withImap(account, async (c, a) => {
       if (!a.allowedFolders) {
-        const all = await c.list({
-          statusQuery: { messages: true, unseen: true, uidValidity: true },
-        });
+        const initial = await c.list();
+        // Fetching STATUS for hundreds of folders can exceed the operation deadline.
+        const all =
+          initial.length <= 20
+            ? await c.list({ statusQuery: { messages: true, unseen: true, uidValidity: true } })
+            : initial;
         return {
           account,
           folders: all.slice(0, 500).map((f) => ({
@@ -257,6 +271,7 @@ export class MailService {
             status: f.status,
           })),
           truncated: all.length > 500,
+          statusOmitted: initial.length > 20,
           contentTrust: CONTENT_TRUST,
         };
       }
@@ -604,7 +619,7 @@ export class MailService {
     draft = false,
   ) {
     const a = this.account(account),
-      data = composeSchema.parse(input);
+      data = internalComposeSchema.parse(input);
     if (thread) {
       if (thread.inReplyTo) clean.parse(thread.inReplyTo);
       for (const ref of thread.references ?? []) clean.parse(ref);
@@ -617,8 +632,8 @@ export class MailService {
       contentType: x.contentType,
       content: Buffer.from(x.base64, 'base64'),
     }));
-    if (attachments.reduce((n, a) => n + a.content.length, 0) > 8 * 1024 * 1024)
-      throw new MailError('Total attachments exceed 8 MiB');
+    if (attachments.reduce((n, a) => n + a.content.length, 0) > 12 * 1024 * 1024)
+      throw new MailError('Total attachments exceed 12 MiB');
     const compiler = nodemailer.createTransport({
       streamTransport: true,
       buffer: true,
@@ -636,7 +651,7 @@ export class MailService {
       disableUrlAccess: true,
     });
     const raw = compiled.message as Buffer;
-    if (raw.length > MAX_MESSAGE) throw new MailError('Message exceeds 8 MiB send limit');
+    if (raw.length > 18 * 1024 * 1024) throw new MailError('Message exceeds 18 MiB send limit');
     return { raw, messageId, envelope: { from: a.email, to: recipients } };
   }
   async draft(account: string, input: Compose, replaceId?: string) {
