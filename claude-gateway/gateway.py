@@ -18,7 +18,7 @@ import secrets
 import sqlite3
 import sys
 import time
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 from mcp.server.auth.provider import (AccessToken, AuthorizationCode, AuthorizeError, RefreshToken,
@@ -33,6 +33,19 @@ from starlette.routing import Route
 
 SCOPE = 'mail'
 CALLBACKS = ('https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback')
+# ChatGPT / Codex custom connectors (same rule as the Telegram connector's OAuth).
+CHATGPT_CALLBACKS = ('https://chatgpt.com/connector_platform_oauth_redirect',
+                     'https://chatgpt.com/connector_platform/oauth/callback')
+CHATGPT_FORM_ACTIONS = CHATGPT_CALLBACKS + ('https://chatgpt.com/connector/oauth/',)
+
+
+def allowed_callback(uri):
+    uri = str(uri)
+    if uri in CALLBACKS or uri in CHATGPT_CALLBACKS:
+        return True
+    u = urlparse(uri)
+    return (u.scheme == 'https' and u.netloc == 'chatgpt.com' and not u.query and not u.fragment
+            and not u.params and re.fullmatch(r'/connector/oauth/[A-Za-z0-9_-]+', u.path) is not None)
 MAX_BODY = 12 * 1024 * 1024
 ACCESS_TTL, REFRESH_TTL = 3600, 30 * 86400
 FORWARD = {'accept', 'content-type', 'mcp-session-id', 'mcp-protocol-version', 'last-event-id'}
@@ -86,8 +99,8 @@ class Provider:
         return OAuthClientInformationFull.model_validate(value) if value else None
 
     async def register_client(self, client):
-        if not client.redirect_uris or any(str(uri) not in CALLBACKS for uri in client.redirect_uris):
-            raise RegistrationError('invalid_redirect_uri', 'Only the Claude callback URLs are allowed')
+        if not client.redirect_uris or not all(allowed_callback(uri) for uri in client.redirect_uris):
+            raise RegistrationError('invalid_redirect_uri', 'Only the Claude and ChatGPT callback URLs are allowed')
         with self.db() as db:
             if db.execute("SELECT COUNT(*) FROM oauth WHERE kind='client' AND expiry>?", (time.time(),)).fetchone()[0] >= 200:
                 raise RegistrationError('invalid_client_metadata', 'Registration capacity reached')
@@ -176,7 +189,7 @@ class Provider:
 
 def page(body, status=200):
     # Chrome applies form-action to the redirect after the form post, so the callbacks are listed.
-    csp = ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' " + ' '.join(CALLBACKS) +
+    csp = ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' " + ' '.join(CALLBACKS + CHATGPT_FORM_ACTIONS) +
            "; frame-ancestors 'none'; base-uri 'none'")
     return HTMLResponse('<!doctype html><html lang="ru"><meta charset="utf-8">'
                         '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Почта для Claude</title>'

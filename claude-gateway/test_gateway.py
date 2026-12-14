@@ -122,6 +122,30 @@ class GatewayTests(unittest.TestCase):
         for uri in ('https://evil.example/api/mcp/auth_callback', CALLBACK + '/x', CALLBACK + '?a=1', 'http://localhost:1/callback'):
             self.assertEqual(self.register(uri).status_code, 400, uri)
 
+    def test_chatgpt_callbacks_connect_like_claude(self):
+        for uri in ('https://chatgpt.com/connector_platform_oauth_redirect',
+                    'https://chatgpt.com/connector_platform/oauth/callback',
+                    'https://chatgpt.com/connector/oauth/abc_DEF-123'):
+            client_id = self.register(uri).json()['client_id']
+            params = {'response_type': 'code', 'client_id': client_id, 'redirect_uri': uri, 'code_challenge': CHALLENGE,
+                      'code_challenge_method': 'S256', 'state': 's2', 'scope': 'mail', 'resource': PUBLIC + '/mcp'}
+            response = self.web.get('/authorize', params=params)
+            page = self.web.get(response.headers['location'])
+            self.assertIn('https://chatgpt.com/connector/oauth/', page.headers['content-security-policy'])
+            data = {**self.form(response.headers['location']), 'code': self.code}
+            back = self.web.post('/connect', data=data, headers={'Origin': PUBLIC})
+            self.assertTrue(back.headers['location'].startswith(uri + '?'), uri)
+            code = parse_qs(urlparse(back.headers['location']).query)['code'][0]
+            token = self.web.post('/token', data={'grant_type': 'authorization_code', 'client_id': client_id, 'code': code,
+                                                  'redirect_uri': uri, 'code_verifier': VERIFIER})
+            self.assertEqual(token.status_code, 200, token.text)
+
+    def test_other_chatgpt_paths_rejected(self):
+        for uri in ('https://chatgpt.com/evil', 'https://chatgpt.com/connector/oauth/a/b',
+                    'https://chatgpt.com/connector/oauth/abc?x=1', 'http://chatgpt.com/connector_platform_oauth_redirect',
+                    'https://chatgpt.com.evil.example/connector_platform_oauth_redirect'):
+            self.assertEqual(self.register(uri).status_code, 400, uri)
+
     def test_wrong_resource(self):
         _, response = self.start(resource='https://other.example/mcp')
         self.assertIn('error=', response.headers['location'])
