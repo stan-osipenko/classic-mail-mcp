@@ -8,6 +8,8 @@ the owner approves the connection with a personal code, Claude gets short-lived 
 - `install.sh install URL CONFIG IMAGE` creates a second mail container, a systemd service and a Caddy site.
   The existing stdio instance is not changed. `install.sh remove` undoes it.
 - `gateway.py new-code` prints a new owner code once. `gateway.py disconnect-all` revokes every connection.
+- `owner.sh add NAME URL PORT` gives one more person a separate sign-in to the same mail server: own address, own code,
+  own tokens. `owner.sh remove NAME` disables it without touching the main entry.
 - Tests: `python -m unittest test_gateway`.
 
 The mail server has full access in this setup. Set sending and deleting tools to "ask every time" in Claude:
