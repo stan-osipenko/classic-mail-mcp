@@ -31,6 +31,8 @@ from starlette.applications import Starlette
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+import mail_wait
+
 SCOPE = 'mail'
 CALLBACKS = ('https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback')
 # ChatGPT / Codex custom connectors (same rule as the Telegram connector's OAuth).
@@ -202,7 +204,46 @@ def page(body, status=200):
                                  'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': csp})
 
 
-def create_app(private, public, backend, *, transport=None, log=print):
+class AsgiEndpoint:
+    """Lets a plain ASGI callable serve a Starlette Route (the path stays whole)."""
+
+    def __init__(self, app): self.app = app
+
+    async def __call__(self, scope, receive, send): await self.app(scope, receive, send)
+
+
+def tool_result(request_id, value=None, error=None):
+    if error is not None:
+        result = {'content': [{'type': 'text', 'text': error}], 'isError': True}
+    else:
+        result = {'content': [{'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}], 'structuredContent': value}
+    return JSONResponse({'jsonrpc': '2.0', 'id': request_id, 'result': result}, headers={'Cache-Control': 'no-store'})
+
+
+def add_tools(raw, content_type, tools):
+    """Append the gateway's own tools to a tools/list answer (JSON or one SSE event)."""
+    def patch(message):
+        result = message.get('result') if isinstance(message, dict) else None
+        if isinstance(result, dict) and isinstance(result.get('tools'), list) and not result.get('nextCursor'):
+            known = {t.get('name') for t in result['tools']}
+            result['tools'] += [t for t in tools if t['name'] not in known]
+        return message
+    if 'text/event-stream' in content_type:
+        lines = raw.decode().split('\n')
+        for index, line in enumerate(lines):
+            if line.startswith('data:'):
+                try:
+                    lines[index] = 'data: ' + json.dumps(patch(json.loads(line[5:])), ensure_ascii=False)
+                except ValueError:
+                    pass
+        return '\n'.join(lines).encode()
+    try:
+        return json.dumps(patch(json.loads(raw)), ensure_ascii=False).encode()
+    except ValueError:
+        return raw
+
+
+def create_app(private, public, backend, *, transport=None, log=print, mail=None):
     public = public.rstrip('/')
     provider = Provider(private, public)
     attempts = []
@@ -263,17 +304,38 @@ def create_app(private, public, backend, *, transport=None, log=print):
             chunks.append(chunk)
         body = b''.join(chunks)
         # Audit trail: which tool was called, never its arguments.
+        method, name, message = '', '', {}
         try:
             message = json.loads(body) if body else {}
-            if isinstance(message, dict) and message.get('method') == 'tools/call':
-                name = str(message.get('params', {}).get('name', ''))
-                log(json.dumps({'event': 'tool', 'name': re.sub(r'[^\w.-]', '?', name)[:80]}), flush=True)
+            if isinstance(message, dict):
+                method = str(message.get('method', ''))
+                if method == 'tools/call':
+                    name = str(message.get('params', {}).get('name', ''))
+                    log(json.dumps({'event': 'tool', 'name': re.sub(r'[^\w.-]', '?', name)[:80]}), flush=True)
         except (ValueError, AttributeError):
             pass
+        if mail is not None and method == 'tools/call' and name in mail_wait.TOOL_NAMES:
+            try:
+                value = await mail.call(name, message.get('params', {}).get('arguments') or {})
+            except Exception as error:  # noqa: BLE001 - a tool error, not a dropped connection
+                return tool_result(message.get('id'), error=f'{type(error).__name__}: {error}'[:500])
+            return tool_result(message.get('id'), value)
         headers = {k: v for k, v in request.headers.items() if k.lower() in FORWARD}
         headers.update({'Authorization': 'Bearer ' + (private / 'backend-token').read_text().strip(),
                         'Accept-Encoding': 'identity'})
         client = httpx.AsyncClient(timeout=httpx.Timeout(130, connect=5), trust_env=False, transport=transport)
+        if mail is not None and method == 'tools/list':
+            try:
+                result = await client.request(request.method, backend, headers=headers, content=body)
+            except httpx.HTTPError:
+                return Response('Mail service unavailable', 503)
+            finally:
+                await client.aclose()
+            kind = result.headers.get('content-type', '')
+            content = add_tools(result.content, kind, mail_wait.TOOLS) if result.status_code == 200 else result.content
+            return Response(content, status_code=502 if result.status_code == 401 else result.status_code, headers={
+                **{k: v for k, v in result.headers.items() if k.lower() in RETURN},
+                'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
         try:
             result = await client.send(client.build_request(request.method, backend, headers=headers, content=body), stream=True)
         except httpx.HTTPError:
@@ -304,8 +366,11 @@ def create_app(private, public, backend, *, transport=None, log=print):
                                                authorization_servers=[AnyHttpUrl(public)], scopes_supported=[SCOPE])
     routes += [Route('/connect', consent, methods=['GET']), Route('/connect', consent_post, methods=['POST']),
                Route('/mcp', proxy, methods=['GET', 'POST', 'DELETE']), Route('/healthz', health)]
+    if mail is not None:
+        routes.append(Route('/wait/{wait_id}/{secret}', AsgiEndpoint(mail.app), methods=['GET', 'POST']))
     app = Starlette(routes=routes)
     app.state.provider = provider
+    app.state.mail = mail
     return app
 
 
@@ -319,5 +384,12 @@ if __name__ == '__main__':
         print('All Claude connections removed')
     else:
         import uvicorn
-        uvicorn.run(create_app(private, os.environ['GATEWAY_PUBLIC_URL'], os.environ['GATEWAY_BACKEND']),
+        public = os.environ['GATEWAY_PUBLIC_URL'].rstrip('/')
+        config = Path(os.environ.get('GATEWAY_MAIL_CONFIG') or Path(__file__).resolve().parent / 'mail' / 'config.json')
+        mail = None
+        if config.exists():   # new-mail subscriptions need IMAP access of their own
+            mail = mail_wait.MailWaits(private, public, mail_wait.load_account(config, os.environ.get('GATEWAY_MAIL_ACCOUNT', '')))
+        else:
+            print(json.dumps({'event': 'mail_waits_off', 'reason': 'no mail config'}), flush=True)
+        uvicorn.run(create_app(private, public, os.environ['GATEWAY_BACKEND'], mail=mail),
                     host='127.0.0.1', port=int(os.environ['GATEWAY_PORT']), access_log=False, log_level='critical')

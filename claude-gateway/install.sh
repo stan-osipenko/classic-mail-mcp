@@ -3,6 +3,7 @@
 # The existing stdio instance and its files are only read, never changed.
 #   ./install.sh install https://mail.example.com /path/to/existing/config.json IMAGE
 #   ./install.sh remove      stop and disable everything; data stays in $ROOT
+#   ./install.sh update      new gateway code from this checkout: test, copy, restart every gateway, check
 # Run install again after a mailbox password change: it rebuilds config.json from the existing one.
 set -euo pipefail
 ROOT=${ROOT:-$HOME/services/mail-claude}
@@ -25,6 +26,35 @@ caddy_apply() { # $1 = new Caddyfile; the old one is kept and restored if the ne
     sudo tee "$CADDY" < "$1" >/dev/null
     sudo systemctl reload caddy || { sudo cp -p "$backup" "$CADDY"; sudo systemctl reload caddy; echo 'Caddy reload failed; restored'; return 1; }
     echo "Caddy updated, previous file: $backup"
+}
+
+run_tests() { (cd "$HERE" && PYTHONDONTWRITEBYTECODE=1 "$ROOT/venv/bin/python" -W ignore -m unittest -q test_gateway test_mail_wait); }
+
+update() { # code only: config, container and tokens stay; the previous files come back if a gateway does not start
+    local units unit port tmp
+    "$ROOT/venv/bin/pip" install -q -r "$HERE/requirements.txt"
+    run_tests
+    for f in gateway.py mail_wait.py; do [ -f "$ROOT/$f" ] && cp -p "$ROOT/$f" "$ROOT/$f.prev"; done
+    cp "$HERE/gateway.py" "$HERE/mail_wait.py" "$ROOT/"
+    units=$(systemctl list-unit-files 'mail-claude*.service' --no-legend | awk '{print $1}')
+    for unit in $units; do
+        sudo systemctl restart "$unit"
+        port=$(systemctl show -p Environment "$unit" | grep -o 'GATEWAY_PORT=[0-9]*' | cut -d= -f2)
+        if ! curl -fsS --retry 15 --retry-delay 1 --retry-all-errors -o /dev/null "http://127.0.0.1:$port/healthz"; then
+            echo "$unit does not answer: restoring the previous code"
+            for f in gateway.py mail_wait.py; do [ -f "$ROOT/$f.prev" ] && cp -p "$ROOT/$f.prev" "$ROOT/$f"; done
+            [ -f "$ROOT/mail_wait.py.prev" ] || rm -f "$ROOT/mail_wait.py"
+            for u in $units; do sudo systemctl restart "$u"; done
+            exit 1
+        fi
+        echo "$unit: ok"
+    done
+    # Wait URLs (/wait/*) must reach the gateways
+    if sudo grep -q "^$BEGIN" "$CADDY" && ! sudo sed -n "/^# BEGIN mail-claude/,/^# END mail-claude/p" "$CADDY" | grep -q '/wait/\*'; then
+        tmp=$(mktemp)
+        sudo sed "/^# BEGIN mail-claude/,/^# END mail-claude/ s|@gateway path /mcp /connect /authorize /token /register /revoke /.well-known/\*\$|& /wait/*|" "$CADDY" > "$tmp"
+        caddy_apply "$tmp"; rm -f "$tmp"
+    fi
 }
 
 remove() {
@@ -54,8 +84,8 @@ target.write_text(json.dumps({'accounts': json.loads(source.read_text())['accoun
 PY
     [ -x "$ROOT/venv/bin/python" ] || python3 -m venv "$ROOT/venv"
     "$ROOT/venv/bin/pip" install -q -r "$HERE/requirements.txt"
-    (cd "$HERE" && PYTHONDONTWRITEBYTECODE=1 "$ROOT/venv/bin/python" -W ignore -m unittest -q test_gateway)
-    cp "$HERE/gateway.py" "$ROOT/gateway.py"
+    run_tests
+    cp "$HERE/gateway.py" "$HERE/mail_wait.py" "$ROOT/"
     sudo docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
     sudo docker run -d --name "$CONTAINER" --restart unless-stopped --init --user "$(id -u):$(id -g)" \
         --memory 256m --read-only --tmpfs /tmp:size=32m --cap-drop=ALL --security-opt=no-new-privileges \
@@ -103,7 +133,7 @@ $host {
     log {
         output discard
     }
-    @gateway path /mcp /connect /authorize /token /register /revoke /.well-known/*
+    @gateway path /mcp /connect /authorize /token /register /revoke /.well-known/* /wait/*
     handle @gateway {
         request_body {
             max_size 12MB
@@ -132,5 +162,6 @@ SITE
 case ${1:-} in
     install) [ $# -eq 4 ] || { sed -n 2,7p "$0"; exit 1; }; install_all "$2" "$3" "$4" ;;
     remove) remove ;;
+    update) update ;;
     *) sed -n 2,7p "$0"; exit 1 ;;
 esac

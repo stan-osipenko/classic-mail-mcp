@@ -77,7 +77,7 @@ ${URL#https://} {
     log {
         output discard
     }
-    @gateway path /mcp /connect /authorize /token /register /revoke /.well-known/*
+    @gateway path /mcp /connect /authorize /token /register /revoke /.well-known/* /wait/*
     handle @gateway {
         request_body {
             max_size 12MB
